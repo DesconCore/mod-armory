@@ -27,3 +27,14 @@ Armory.MinLevel = 1
 Armory.SaveOnPlayerSave = 1
 
 ###################################################################################################
+
+#
+#   Armory.ArenaHistory
+#       Description: Record every rated arena match (teams, ratings
+#                    before/after, map, duration) to
+#                    armory_arena_history for the WoW-Armory website
+#                    match history pages.
+#       Default:     1 - (Enabled)
+#                    0 - (Disabled)
+#
+Armory.ArenaHistory = 1

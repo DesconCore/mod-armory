@@ -15,10 +15,14 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "ArenaTeam.h"
+#include "ArenaTeamMgr.h"
+#include "Battleground.h"
 #include "Config.h"
 #include "DatabaseEnv.h"
 #include "Player.h"
 #include "ScriptMgr.h"
+#include <unordered_map>
 
 namespace
 {
@@ -130,6 +134,124 @@ namespace
             player->GetFloatValue(UNIT_FIELD_POWER_REGEN_FLAT_MODIFIER + POWER_MANA),
             player->GetFloatValue(UNIT_FIELD_POWER_REGEN_INTERRUPTED_FLAT_MODIFIER + POWER_MANA));
     }
+    // Arena match history (armory_arena_history).
+    //
+    // OnBattlegroundEnd runs after Arena::EndBattleground has already
+    // applied and saved the new team ratings, so the ratings from before
+    // the match are captured in OnArenaStart and kept here, keyed by the
+    // battleground instance id, until the match ends.
+    struct PendingArenaMatch
+    {
+        uint32 allianceRatingBefore = 0;
+        uint32 hordeRatingBefore = 0;
+        bool hasAllianceRating = false;
+        bool hasHordeRating = false;
+        uint32 startTimeAtGatesOpen = 0;
+    };
+
+    std::unordered_map<uint32, PendingArenaMatch>& PendingArenaMatches()
+    {
+        static std::unordered_map<uint32, PendingArenaMatch> pending;
+        return pending;
+    }
+
+    bool ArenaHistoryEnabled()
+    {
+        return sConfigMgr->GetOption<bool>("Armory.Enabled", true)
+            && sConfigMgr->GetOption<bool>("Armory.ArenaHistory", true);
+    }
+
+    void CaptureArenaRatings(Battleground* bg)
+    {
+        if (!ArenaHistoryEnabled() || !bg->isArena() || !bg->isRated())
+            return;
+
+        PendingArenaMatch pending;
+        pending.startTimeAtGatesOpen = bg->GetStartTime();
+        if (ArenaTeam* team = sArenaTeamMgr->GetArenaTeamById(bg->GetArenaTeamIdForTeam(TEAM_ALLIANCE)))
+        {
+            pending.allianceRatingBefore = team->GetRating();
+            pending.hasAllianceRating = true;
+        }
+        if (ArenaTeam* team = sArenaTeamMgr->GetArenaTeamById(bg->GetArenaTeamIdForTeam(TEAM_HORDE)))
+        {
+            pending.hordeRatingBefore = team->GetRating();
+            pending.hasHordeRating = true;
+        }
+        PendingArenaMatches()[bg->GetInstanceID()] = pending;
+    }
+
+    void RecordArenaMatch(Battleground* bg, TeamId winnerTeamId)
+    {
+        auto pendingItr = PendingArenaMatches().find(bg->GetInstanceID());
+        PendingArenaMatch pending;
+        if (pendingItr != PendingArenaMatches().end())
+        {
+            pending = pendingItr->second;
+            PendingArenaMatches().erase(pendingItr);
+        }
+
+        if (!ArenaHistoryEnabled() || !bg->isArena() || !bg->isRated())
+            return;
+
+        // A draw (time limit) has no winner; both teams lose rating.
+        // The horde team is stored in the winner columns and the
+        // alliance team in the loser columns, with isDraw = 1, so the
+        // website can still find the match from either team.
+        bool const isDraw = winnerTeamId == TEAM_NEUTRAL;
+        TeamId const winnerSide = isDraw ? TEAM_HORDE : winnerTeamId;
+        TeamId const loserSide = Battleground::GetOtherTeamId(winnerSide);
+
+        ArenaTeam* winnerTeam = sArenaTeamMgr->GetArenaTeamById(bg->GetArenaTeamIdForTeam(winnerSide));
+        ArenaTeam* loserTeam = sArenaTeamMgr->GetArenaTeamById(bg->GetArenaTeamIdForTeam(loserSide));
+        if (!winnerTeam || !loserTeam || winnerTeam == loserTeam)
+            return;
+
+        uint32 const winnerRatingAfter = winnerTeam->GetRating();
+        uint32 const loserRatingAfter = loserTeam->GetRating();
+        // If the start of the match was not captured (for example the
+        // module was enabled mid-match), fall back to the final rating
+        // so the row is still recorded with a zero change.
+        uint32 const winnerRatingBefore = (winnerSide == TEAM_ALLIANCE ? pending.hasAllianceRating : pending.hasHordeRating)
+            ? (winnerSide == TEAM_ALLIANCE ? pending.allianceRatingBefore : pending.hordeRatingBefore)
+            : winnerRatingAfter;
+        uint32 const loserRatingBefore = (loserSide == TEAM_ALLIANCE ? pending.hasAllianceRating : pending.hasHordeRating)
+            ? (loserSide == TEAM_ALLIANCE ? pending.allianceRatingBefore : pending.hordeRatingBefore)
+            : loserRatingAfter;
+
+        // GetStartTime() counts from battleground creation, including
+        // preparation; the value captured when the gates opened is
+        // subtracted so duration is the fight itself.
+        uint32 const duration = bg->GetStartTime() > pending.startTimeAtGatesOpen
+            ? (bg->GetStartTime() - pending.startTimeAtGatesOpen) / 1000
+            : 0;
+
+        std::string winnerName = winnerTeam->GetName();
+        std::string loserName = loserTeam->GetName();
+        CharacterDatabase.EscapeString(winnerName);
+        CharacterDatabase.EscapeString(loserName);
+
+        CharacterDatabase.Execute(
+            "INSERT INTO `armory_arena_history` ("
+            "`matchTime`, `arenaType`, `mapId`, `duration`, `isDraw`, "
+            "`winnerTeamId`, `winnerTeamName`, `winnerRatingBefore`, `winnerRatingAfter`, `winnerRatingChange`, "
+            "`loserTeamId`, `loserTeamName`, `loserRatingBefore`, `loserRatingAfter`, `loserRatingChange`) "
+            "VALUES (UNIX_TIMESTAMP(), {}, {}, {}, {}, {}, '{}', {}, {}, {}, {}, '{}', {}, {}, {})",
+            static_cast<uint32>(bg->GetArenaType()),
+            bg->GetMapId(),
+            duration,
+            isDraw ? 1 : 0,
+            winnerTeam->GetId(),
+            winnerName,
+            winnerRatingBefore,
+            winnerRatingAfter,
+            static_cast<int32>(winnerRatingAfter) - static_cast<int32>(winnerRatingBefore),
+            loserTeam->GetId(),
+            loserName,
+            loserRatingBefore,
+            loserRatingAfter,
+            static_cast<int32>(loserRatingAfter) - static_cast<int32>(loserRatingBefore));
+    }
 }
 
 class ArmoryPlayerScript : public PlayerScript
@@ -152,7 +274,40 @@ public:
     }
 };
 
+class ArmoryArenaScript : public ArenaScript
+{
+public:
+    ArmoryArenaScript()
+        : ArenaScript("ArmoryArenaScript", { ARENAHOOK_ON_ARENA_START }) { }
+
+    void OnArenaStart(Battleground* bg) override
+    {
+        CaptureArenaRatings(bg);
+    }
+};
+
+class ArmoryBattlegroundScript : public AllBattlegroundScript
+{
+public:
+    ArmoryBattlegroundScript()
+        : AllBattlegroundScript("ArmoryBattlegroundScript",
+            { ALLBATTLEGROUNDHOOK_ON_BATTLEGROUND_END, ALLBATTLEGROUNDHOOK_ON_BATTLEGROUND_DESTROY }) { }
+
+    void OnBattlegroundEnd(Battleground* bg, TeamId winnerTeamId) override
+    {
+        RecordArenaMatch(bg, winnerTeamId);
+    }
+
+    void OnBattlegroundDestroy(Battleground* bg) override
+    {
+        // Match never ended normally: drop the captured ratings.
+        PendingArenaMatches().erase(bg->GetInstanceID());
+    }
+};
+
 void AddSC_Armory()
 {
     new ArmoryPlayerScript();
+    new ArmoryArenaScript();
+    new ArmoryBattlegroundScript();
 }
